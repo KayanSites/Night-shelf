@@ -460,8 +460,8 @@ textarea.box{width:100%;min-height:80px;background:var(--shelf);border:1px solid
     <div class="form-error" id="loginError" role="alert"></div>
     <div class="field"><label for="liEmail">Email</label><input id="liEmail" type="email" placeholder="you@example.com" autocomplete="email"></div>
     <div class="field"><label for="liPass">Password</label><input id="liPass" type="password" placeholder="••••••••"></div>
-    <button class="forgot" onclick="toast('Demo accounts live in this browser only — create a new one if it\'s lost.')">Forgot password?</button>
-    <button class="btn btn-brass" onclick="doLogin()">Log In</button>
+    <button class="forgot" onclick="forgotPassword()">Forgot password?</button>
+    <button class="btn btn-brass" id="loginBtn" onclick="doLogin()">Log In</button>
     <button class="btn btn-ghost" onclick="go('v-signup')">Don't have an account? <b>Sign up</b></button>
   </div>
 </section>
@@ -476,9 +476,9 @@ textarea.box{width:100%;min-height:80px;background:var(--shelf);border:1px solid
     <div class="field"><label for="suEmail">Email</label><input id="suEmail" type="email" placeholder="you@example.com" autocomplete="email"></div>
     <div class="field"><label for="suPass">Password</label><input id="suPass" type="password" placeholder="••••••••"></div>
     <div class="field"><label for="suPass2">Confirm password</label><input id="suPass2" type="password" placeholder="••••••••"></div>
-    <button class="btn btn-brass" onclick="doSignup()">Sign Up</button>
+    <button class="btn btn-brass" id="signupBtn" onclick="doSignup()">Sign Up</button>
     <button class="btn btn-ghost" onclick="go('v-login')">Already have an account? <b>Log in</b></button>
-    <p class="auth-note">Demo accounts are stored only in this browser — don't reuse a real password. Your name appears next to your Book Club reviews.</p>
+    <p class="auth-note" id="signupNote">Your name appears next to your Book Club reviews.</p>
   </div>
 </section>
 
@@ -871,6 +871,85 @@ const sb = {
 };
 
 /* =========================================================
+   2b. AUTHENTICATION
+   When Supabase is configured, accounts are REAL (Supabase
+   Auth) and the library syncs to the cloud, so the same
+   account opens on phone and laptop. Without Supabase the
+   app falls back to the local demo accounts it always had.
+   ========================================================= */
+var auth = {
+  token:null, userId:null, email:null, refresh:null,
+
+  async api(path, body, method='POST'){
+    const r = await fetch(`${CONFIG.SUPABASE_URL}/auth/v1/${path}`, {
+      method,
+      headers:{'apikey':CONFIG.SUPABASE_KEY,'Content-Type':'application/json',
+               ...(this.token?{'Authorization':'Bearer '+this.token}:{})},
+      body: body?JSON.stringify(body):undefined });
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.msg||j.error_description||j.message||'Auth failed');
+    return j;
+  },
+  /* keep the session so refreshing (or reopening) stays logged in */
+  save(s){
+    this.token=s.access_token; this.refresh=s.refresh_token;
+    this.userId=s.user?.id; this.email=s.user?.email;
+    store.set('ns_sb_session', JSON.stringify({t:this.token,r:this.refresh,id:this.userId,e:this.email}));
+  },
+  clear(){ this.token=this.refresh=this.userId=this.email=null; store.del('ns_sb_session'); },
+
+  async signup(name,email,pass){
+    const s = await this.api('signup',{email,password:pass,data:{name}});
+    /* if email confirmation is ON, there's no session yet — sign in explicitly */
+    if(s.access_token) this.save(s); else await this.login(email,pass);
+    return true;
+  },
+  async login(email,pass){
+    const s = await this.api('token?grant_type=password',{email,password:pass});
+    this.save(s); return true;
+  },
+  async restore(){
+    let raw; try{ raw = JSON.parse(store.get('ns_sb_session')||'null'); }catch(e){}
+    if(!raw?.r) return false;
+    this.token=raw.t; this.refresh=raw.r; this.userId=raw.id; this.email=raw.e;
+    try{ const s = await this.api('token?grant_type=refresh_token',{refresh_token:raw.r}); this.save(s); return true; }
+    catch(e){ this.clear(); return false; }
+  },
+  async reset(email){ await this.api('recover',{email}); },
+  /* auth-scoped REST calls (RLS uses the user's token, not the anon key) */
+  headers(){ return {'apikey':CONFIG.SUPABASE_KEY,'Authorization':'Bearer '+this.token,'Content-Type':'application/json'}; }
+};
+
+/* ---------- cloud library: one row per user ---------- */
+var cloud = {
+  async pull(){
+    const r = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/libraries?user_id=eq.${auth.userId}&select=*`,
+      {headers:auth.headers()});
+    if(!r.ok) throw new Error('pull');
+    const rows = await r.json();
+    return rows[0]||null;
+  },
+  async push(){
+    if(!sbOn()||!auth.token||!data) return;
+    const u = me();
+    const row = { user_id:auth.userId, name:u.name, member_id:u.memberId,
+      profile:{goals:u.goals, prefs:u.prefs, joined:u.joined}, library:data };
+    const r = await fetch(`${CONFIG.SUPABASE_URL}/rest/v1/libraries`, {
+      method:'POST',
+      headers:{...auth.headers(),'Prefer':'resolution=merge-duplicates'},   // upsert
+      body:JSON.stringify(row) });
+    if(!r.ok) console.warn('cloud push failed', r.status);
+  }
+};
+/* debounced auto-save: every local save also syncs to the cloud */
+let pushTimer=null;
+function syncSoon(){
+  if(!sbOn()||!auth.token) return;
+  clearTimeout(pushTimer);
+  pushTimer=setTimeout(()=>cloud.push().catch(()=>{}), 1200);
+}
+
+/* =========================================================
    3. GLOBAL STATE
    ========================================================= */
 const SPINE_COLORS = ['#7C3B41','#2F5D5A','#B08A2E','#A05C3B','#2E4057','#5C3A56','#4A5D34'];
@@ -934,37 +1013,118 @@ function users(){ return JSON.parse(store.get('ns_users')||'{}'); }
 function saveUsers(u){ store.set('ns_users', JSON.stringify(u)); }
 function uid(){ return (crypto.randomUUID?.()||('m'+Date.now().toString(36)+Math.random().toString(36).slice(2,8))); }
 
-function doSignup(){
+function busy(btn, on, label){
+  btn.disabled = on;
+  btn.textContent = on ? 'Just a moment…' : label;
+}
+async function doSignup(){
   const err=document.getElementById('signupError');
+  const btn=document.getElementById('signupBtn');
   const name=document.getElementById('suName').value.trim();
   const email=document.getElementById('suEmail').value.trim().toLowerCase();
   const p1=document.getElementById('suPass').value, p2=document.getElementById('suPass2').value;
+  err.textContent='';
   if(!name||!email||!p1){ err.textContent='Name, email and password are all needed.'; return; }
   if(p1!==p2){ err.textContent="Passwords don't match."; return; }
+  if(p1.length<6){ err.textContent='Password needs at least 6 characters.'; return; }
+
+  if(sbOn()){
+    busy(btn,true,'Sign Up');
+    try{
+      await auth.signup(name,email,p1);
+      await startCloudSession(name);
+    }catch(e){
+      err.textContent = /already/i.test(e.message)
+        ? 'That email already has a room — log in instead.'
+        : (e.message||'Could not create the account.');
+      busy(btn,false,'Sign Up'); return;
+    }
+    busy(btn,false,'Sign Up'); return;
+  }
+  /* local demo fallback */
   const u=users();
   if(u[email]){ err.textContent='That email already has a room — log in instead.'; return; }
   u[email]={name, pass:p1, joined:new Date().toISOString(), memberId:uid(),
     goals:[{id:uid(),type:'books',target:12}], prefs:{font:'medium',remDaily:false,remWeekly:false}};
-  saveUsers(u);
-  store.set('ns_session',email);
-  enter();
+  saveUsers(u); store.set('ns_session',email); enter();
 }
-function doLogin(){
+
+async function doLogin(){
   const err=document.getElementById('loginError');
+  const btn=document.getElementById('loginBtn');
   const email=document.getElementById('liEmail').value.trim().toLowerCase();
   const pass=document.getElementById('liPass').value;
+  err.textContent='';
+  if(!email||!pass){ err.textContent='Email and password are both needed.'; return; }
+
+  if(sbOn()){
+    busy(btn,true,'Log In');
+    try{
+      await auth.login(email,pass);
+      await startCloudSession();
+    }catch(e){
+      err.textContent = /confirm/i.test(e.message)
+        ? 'Confirm your email first — check your inbox.'
+        : "Email and password don't match an account.";
+      busy(btn,false,'Log In'); return;
+    }
+    busy(btn,false,'Log In'); return;
+  }
   const u=users();
   if(!u[email]||u[email].pass!==pass){ err.textContent="Email and password don't match a room here."; return; }
-  store.set('ns_session',email);
-  enter();
+  store.set('ns_session',email); enter();
 }
+
+/* Pull the cloud library (or seed it from whatever is on this device),
+   then open the app. This is what makes phone + laptop match. */
+async function startCloudSession(newName){
+  session = auth.email;
+  const u = users();
+  let row=null;
+  try{ row = await cloud.pull(); }catch(e){ /* offline: fall back to local copy */ }
+
+  if(row){                       /* existing cloud account → cloud wins */
+    u[session] = { name: row.name || newName || 'Reader',
+      memberId: row.member_id || uid(),
+      joined: row.profile?.joined || new Date().toISOString(),
+      goals: row.profile?.goals || [{id:uid(),type:'books',target:12}],
+      prefs: row.profile?.prefs || {font:'medium',remDaily:false,remWeekly:false},
+      cloud:true };
+    saveUsers(u);
+    store.set('ns_data_'+session, JSON.stringify(row.library&&row.library.books ? row.library : {books:[]}));
+  }else{                          /* first time on the cloud → keep what's here and upload it */
+    const local = u[session];
+    u[session] = { name: newName || local?.name || (auth.email.split('@')[0]),
+      memberId: local?.memberId || uid(),
+      joined: local?.joined || new Date().toISOString(),
+      goals: local?.goals || [{id:uid(),type:'books',target:12}],
+      prefs: local?.prefs || {font:'medium',remDaily:false,remWeekly:false},
+      cloud:true };
+    saveUsers(u);
+  }
+  store.set('ns_session', session);
+  enter();
+  if(!row) cloud.push().catch(()=>{});     // seed the cloud row
+  toast(row ? 'Welcome back — your shelves are here 📚' : 'Your room is ready 🕯');
+}
+
+async function forgotPassword(){
+  const email=document.getElementById('liEmail').value.trim().toLowerCase();
+  if(!sbOn()){ toast("Demo accounts live in this browser only — create a new one if it's lost."); return; }
+  if(!email){ document.getElementById('loginError').textContent='Type your email above first, then tap this.'; return; }
+  try{ await auth.reset(email); toast('Reset link sent — check your inbox 📧'); }
+  catch(e){ toast('Could not send the reset email'); }
+}
+
 function logout(){
   pauseTimer();
+  if(sbOn()&&auth.token){ cloud.push().catch(()=>{}); auth.clear(); }
   store.del('ns_session'); session=null; data=null;
-  viewStack=[]; go('v-login');
+  viewStack=[]; show('v-splash');
+  const sa=document.getElementById('splashActions'); if(sa) sa.style.visibility='visible';
 }
 function me(){ return users()[session]; }
-function patchMe(fn){ const u=users(); fn(u[session]); saveUsers(u); }
+function patchMe(fn){ const u=users(); fn(u[session]); saveUsers(u); syncSoon(); }
 
 /* =========================================================
    6. DATA + MIGRATION (v2 libraries upgrade in place)
@@ -988,7 +1148,7 @@ function loadData(){
     }
   });
 }
-function saveData(){ store.set('ns_data_'+session, JSON.stringify(data)); }
+function saveData(){ store.set('ns_data_'+session, JSON.stringify(data)); syncSoon(); }
 function todayKey(d=new Date()){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function markActivity(pts=1){ const k=todayKey(); data.activity[k]=(data.activity[k]||0)+pts; saveData(); }
 function monthKey(d=new Date()){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
@@ -1006,11 +1166,23 @@ function enter(){
   checkAchievements(true);
   maybeRemind();
 }
-function boot(){
+async function boot(){
   initDust();
   show('v-splash');
-  /* already signed in? glide into the room after a short beat.
-     otherwise the welcome page waits for Log In / Sign Up. */
+  document.getElementById('signupNote').textContent = sbOn()
+    ? 'One account, every device — your shelves follow you. Your name appears next to your Book Club reviews.'
+    : "Demo accounts are stored only in this browser — don't reuse a real password.";
+
+  /* 1) a real (cloud) session? restore it and sync down. */
+  if(sbOn()){
+    const actions=document.getElementById('splashActions');
+    actions.style.visibility='hidden';
+    try{
+      if(await auth.restore()){ await startCloudSession(); return; }
+    }catch(e){ /* fall through to the welcome buttons */ }
+    actions.style.visibility='visible';
+  }
+  /* 2) local demo session? glide in. */
   const s = store.get('ns_session');
   if(s && users()[s]){
     document.getElementById('splashActions').style.visibility='hidden';
